@@ -352,7 +352,9 @@ void run() {
         Require(VertexBufferReadSize(input[0], 5, 1) == 176, "bounded vertex fetch failed");
         input[0].resource.fields[2] = 5;
         Require(live.TryGet(104, input) == bounded, "bounded record count rebuilt the layout");
-        fails([&] { VertexBufferReadSize(input[0], 5, 1); });
+        Require(VertexBufferReadSize(input[0], 5, 1) == 176, "a strided OOB_SELECT 2 fetch at NUM_RECORDS was rejected");
+        input[0].resource.fields[2] = 0;
+        Require(VertexFetchOutOfRange(input[0]) && VertexBufferReadSize(input[0], 5, 1) == 16, "a zero-record OOB_SELECT 2 fetch did not retain the zero binding");
     }
     {
         VertexInputCache thrashing(ctx, 2);
