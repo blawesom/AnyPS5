@@ -47,7 +47,7 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1032, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(State) == 1048, "State changed: update CanonicalPipelineState and the recipe codec");
 static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
@@ -56,7 +56,7 @@ static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "Tessel
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 22u;
+constexpr std::uint32_t FileFormat = 23u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -215,6 +215,7 @@ void encodeState(Writer& writer, const State& state) {
         writer.Raw(color.componentMapping);
         writer.Raw(color.partialWriteMask);
         writer.Raw(color.mergeBlend);
+        for (const auto value : color.blendConstants) writer.Raw(value);
     }
     writer.Raws(std::span<const VkPipelineColorBlendAttachmentState>(state.blends));
     for (const auto value : state.blendConstants) writer.Raw(value);
@@ -291,6 +292,7 @@ void decodeState(Reader& reader, State& state) {
         color.componentMapping = reader.Raw<std::uint8_t>();
         color.partialWriteMask = reader.Raw<std::uint32_t>();
         color.mergeBlend = reader.Raw<std::uint32_t>();
+        for (auto& value : color.blendConstants) value = reader.Raw<std::uint32_t>();
         state.colors.push_back(color);
     }
     reader.Raws(state.blends, 8u);
@@ -1551,6 +1553,7 @@ State CanonicalPipelineState(const State& state) {
         canonicalColor.componentMapping = color.componentMapping;
         canonicalColor.partialWriteMask = color.partialWriteMask;
         canonicalColor.mergeBlend = color.mergeBlend;
+        canonicalColor.blendConstants = color.blendConstants;
         canonical.colors.push_back(canonicalColor);
     }
     canonical.blends = state.blends;
