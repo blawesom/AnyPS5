@@ -5256,6 +5256,33 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     Require(GuestBufferMemory::CarriedShadowCopies() == first + 1, "a staged region nobody wrote since its last use was not copied in from that use's device shadow");
     recorder.Sync();
     Require(std::all_of(static_cast<const std::byte*>(block), static_cast<const std::byte*>(block) + bytes, [](std::byte value) { return value == std::byte{0x11}; }), "a carried copy-in changed the guest bytes");
+    if ((context.pushDescriptors || context.bufferDeviceAddress) && std::getenv("APS5_NO_CHANGED_COPY_BACK") == nullptr) {
+        struct Restore {
+            bool enabled;
+            ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, enabled); }
+        } restore{RuntimeSwitches::Set(RuntimeSwitch::PassStaging)};
+        RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, true);
+        std::vector<std::unique_ptr<GuestBufferMemory>> builds;
+        std::array<VkBuffer, 2> shadows{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        std::uint32_t adjustment = 0;
+        for (std::uint32_t build = 0; build < 2; ++build) {
+            auto memory = std::make_unique<GuestBufferMemory>(context);
+            memory->AllowDeviceStaging();
+            memory->AllowPassStaging();
+            memory->AddWritable(element, elementBytes, false, true);
+            memory->Upload(false);
+            memory->RecordStagingCopies(recorder);
+            memory->RecordCopyBacks(recorder);
+            recorder.NotePendingWrites(memory->Writes());
+            memory->MarkDirectWrites();
+            memory->NotePassShadows(recorder);
+            shadows[build] = memory->Descriptor(element, elementBytes, adjustment).buffer;
+            builds.push_back(std::move(memory));
+        }
+        Require(shadows[0] != VK_NULL_HANDLE && shadows[0] == shadows[1], "two pass-staged copies did not share their destination");
+        recorder.Sync();
+        std::cout << "reused pass staging preserved sequential writes\n";
+    }
     use(recorder);
     std::memset(reinterpret_cast<void*>(element + 8192), 0x22, 4096);
     AgcDriver::GuestMemory::BumpCollectEpoch();
