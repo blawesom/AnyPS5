@@ -391,7 +391,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
     }
 }
 
-void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
+void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments, bool itemRefusalRetried) {
     PerformanceTimer timing("Driver.Dispatch");
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
     if (SkippedShader(address) || RefusedDispatch(address)) return;
@@ -528,7 +528,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
         std::shared_ptr<SplitTableCallParts> split;
         try {
-            split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule);
+            split = SplitTableCallPartsFor(request, ((rsrc1->second & 0x3fu) + 1u) * vectorGranule, [&] {
+                if (pipelineCandidate && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "split_table_call");
+            });
         } catch (const std::exception& error) {
             if (resolving) throw;
             std::string reason = error.what();
@@ -675,6 +677,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     timing.Mark("decode_key_device_setup");
     bool readsClear = false;
     const bool queueMisses = pipelineCandidate && DispatchMissItemsEnabled() && !noDispatchCache && !stampValidate() && !verifyDataHits();
+    const bool pendingAtStart = queueMisses && DrawPipeline::Queue0().Busy();
     bool lateItem = false;
     bool recipeLess = false;
     const char* drainSite = "cache_miss";
@@ -805,6 +808,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             return;
         } catch (const std::exception& error) {
             if (resolving) throw;
+            if (lateItem && pendingAtStart && !itemRefusalRetried) {
+                DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "item_refused");
+                dispatch(queue, packet, submission, indirectArguments, true);
+                return;
+            }
             std::string dump;
             if (dumpShaders) {
                 const auto regions = shaderMemory->Regions();
