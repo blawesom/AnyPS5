@@ -544,6 +544,7 @@ EvaluatorReads BasicEvaluator<TNode>::Reads(const IrResourcePlan& program, const
         case IrOpcode::GetShaderBase:
         case IrOpcode::Phi:
         case IrOpcode::ReadFirstLane:
+        case IrOpcode::ReadLane:
         case IrOpcode::BitCastU32F32:
         case IrOpcode::BitCastF32U32:
         case IrOpcode::CompositeExtractU64:
@@ -589,6 +590,10 @@ bool BasicEvaluator<TNode>::EvaluateInst(const TNode& inst, std::uint64_t& resul
             active.ReportInaccessibleReads(_inaccessible);
             active.ReportNullRootReads(_nullRoots);
             return active.EvaluateWide(inst.Argument(0), result);
+        }
+        case IrOpcode::ReadLane: {
+            if (Detail::StageHasHelperLanes(_program.stage) || inst.ArgumentCount() != 2u || inst.Argument(0).Type() != IrType::U32 || inst.Argument(1).Type() != IrType::U32 || !Detail::ScalarLaneSelector(inst.Argument(1).Value())) return false;
+            return EvaluateWide(inst.Argument(0), result);
         }
         case IrOpcode::BitCastU32F32:
         case IrOpcode::BitCastF32U32: return Arg(inst, 0, result);

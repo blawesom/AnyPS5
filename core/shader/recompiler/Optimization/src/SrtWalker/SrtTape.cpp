@@ -150,6 +150,9 @@ private:
                 contexts.push_back({laneMask != nullptr ? laneMask->Resolve() : nullptr, current.clean, current.cleanSlots});
                 return compile(value->Argument(0), static_cast<std::uint32_t>(contexts.size() - 1), depth + 1);
             }
+            case IrOpcode::ReadLane:
+                if (value->ArgumentCount() != 2 || value->Argument(0)->Type() != IrType::U32 || value->Argument(1)->Type() != IrType::U32 || StageHasHelperLanes(plan.stage) || !ScalarLaneSelector(value->Argument(1))) return fail();
+                return compile(value->Argument(0), context, depth + 1);
             case IrOpcode::BitCastU32F32:
             case IrOpcode::BitCastF32U32:
                 if (value->ArgumentCount() < 1) return malformedFail();
