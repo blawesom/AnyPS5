@@ -20939,6 +20939,44 @@ void bandedDetileTests(Device& device) {
         imageBatch.SubmitAndWait();
         requireBytes(imageRetiled.Bytes(), expectedImage, what + ", image round trip");
     }
+    {
+        TileMipLayout mip{};
+        mip.width = 32;
+        mip.height = 64;
+        mip.pitchBytes = mip.width * 4u;
+        mip.blocksPerRow = mip.width;
+        mip.tiledSize = mip.linearSize = mip.pitchBytes * mip.height;
+        const auto bytes = static_cast<std::size_t>(mip.linearSize);
+        auto limited = context;
+        limited.limits.maxStorageBufferRange = 512u;
+        TextureDetiler detiler(limited);
+        Buffer original(limited, 2u * bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buffer current(limited, 2u * bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buffer destination(limited, 2u * bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::vector<std::byte> expected(2u * bytes, std::byte{0x42});
+        std::fill(destination.Bytes().begin(), destination.Bytes().end(), std::byte{0x42});
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            original.Bytes()[index] = static_cast<std::byte>((index * 37u + 19u) & 0xffu);
+            current.Bytes()[index] = original.Bytes()[index];
+            const bool changed = index % 7u == 3u || index % 11u == 4u;
+            if (changed) {
+                current.Bytes()[index] ^= std::byte{0x5au};
+                expected[index] = current.Bytes()[index];
+            }
+        }
+        detiler.BeginBatch();
+        CommandBatch batch(context);
+        const auto commands = batch.Handle();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        for (std::uint32_t layer = 0; layer < 2u; ++layer) {
+            const auto offset = static_cast<std::uint64_t>(layer) * bytes;
+            detiler.Dispatch(commands, TextureTileMode::kLinear, 4u, current.Handle(), offset, destination.Handle(), offset, mip, true, layer, false, {}, offset, original.Handle());
+        }
+        hostBarrier(context, commands);
+        batch.SubmitAndWait();
+        requireBytes(destination.Bytes(), expected, "independent baselines for zero and nonzero offsets under banded changed-only retile");
+        std::puts("independent layered snapshot baselines under banded detiling: passed");
+    }
     std::cout << "oversized detile band tests passed\n";
 }
 

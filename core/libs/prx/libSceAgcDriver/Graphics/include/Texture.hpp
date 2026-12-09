@@ -30,6 +30,7 @@
 namespace AgcDriver::Graphics {
 
 class Buffer;
+class DeviceBuffer;
 class ResidentColor;
 class CommandBatch;
 class FlushExclusion {
@@ -370,6 +371,8 @@ public:
     VkImageView AttachmentProxyView();
     void RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
     void RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
+    void PrepareLinearDraw();
+    void FinishLinearDraw();
     void WriteBack();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
     void MarkDirty();
@@ -1104,6 +1107,8 @@ private:
     std::atomic<bool> anyUnmapped{false};
     std::map<std::uint64_t, std::uint64_t> keptAtUnwatch;
     std::shared_ptr<Buffer> savedBytes;
+    std::shared_ptr<DeviceBuffer> linearDrawOriginal;
+    std::shared_ptr<DeviceBuffer> linearDrawSnapshot;
     std::vector<std::uint64_t> savedTicket;
     std::uint64_t lastSaveTicket = 0;
     std::vector<bool> baselineDue;
