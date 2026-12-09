@@ -25,11 +25,13 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -299,6 +301,66 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+std::atomic<int> collectionObservation{0};
+std::atomic<std::uint64_t> collectionStoreAddress{0};
+
+void ObserveCollection(int point) {
+    collectionObservation.store(point, std::memory_order_release);
+    if (point != 1) return;
+    const auto address = collectionStoreAddress.exchange(0, std::memory_order_acq_rel);
+    if (address == 0) return;
+    constexpr std::uint32_t stored = 0x1234u;
+    std::memcpy(reinterpret_cast<void*>(address), &stored, sizeof(stored));
+}
+
+struct CollectionObservationHook {
+    CollectionObservationHook() { AgcDriver::GuestMemory::SetObservationHookForTest(&ObserveCollection); }
+    ~CollectionObservationHook() {
+        AgcDriver::GuestMemory::SetObservationHookForTest(nullptr);
+        collectionStoreAddress.store(0, std::memory_order_release);
+    }
+    CollectionObservationHook(const CollectionObservationHook&) = delete;
+    CollectionObservationHook& operator=(const CollectionObservationHook&) = delete;
+};
+
+void ScanCollectionOrderingTests() {
+#ifndef _WIN32
+    GuestHeap heap(true);
+    const CollectionObservationHook hook;
+    collectionStoreAddress.store(heap.Address(), std::memory_order_release);
+    collectionObservation.store(0, std::memory_order_release);
+    const AgcDriver::Graphics::GuestRuns ranges{{heap.Address(), heap.Address() + Block}};
+    const auto scanned = AgcDriver::Graphics::GuestNonzeroBlocks(ranges);
+    Require(collectionObservation.load(std::memory_order_acquire) == 2, "the ordering scan did not complete its write collection");
+    Require(heap.Load(0) == 0x1234u, "the ordering observation did not make its guest store");
+    Require(scanned == ranges, "a populated-page snapshot hid a store made during the following write collection");
+    std::puts("heap mirror scan ordered after write collection: passed");
+#endif
+}
+
+void ScanReuseTests() {
+#ifndef _WIN32
+    void* raw = nullptr;
+    AgcDriver::Graphics::GuestRuns ranges;
+    {
+        GuestHeap heap(true);
+        heap.Store(0, 0x1234u);
+        Require(heap.Load(0) == 0x1234u, "the scan fixture's direct store did not land");
+        const CollectionObservationHook hook;
+        ranges = {{heap.Address(), heap.Address() + Block}};
+        Require(!AgcDriver::Graphics::GuestNonzeroBlocks(ranges).empty(), "the nonzero scan fixture did not record a populated block");
+        Require(collectionObservation.load(std::memory_order_acquire) == 2, "the nonzero scan did not complete its write collection before being consumed");
+        collectionObservation.store(0, std::memory_order_release);
+        raw = heap.Raw();
+    }
+    GuestHeap reused(true, 1, HeapBytes, raw);
+    Require(reused.Address() == ranges.front().first, "the zeroed scan fixture did not reuse the populated heap's address");
+    Require(reused.Load(0) == 0, "the remapped scan fixture was not zero-filled");
+    Require(AgcDriver::Graphics::GuestNonzeroBlocks(ranges).empty(), "a remapped address returned the previous mapping's nonzero scan");
+    std::puts("heap mirror scan cache reset across address reuse: passed");
+#endif
+}
+
 void ResidentTests(AgcDriver::VulkanDevice& device) {
     GuestHeap read(false);
     GuestHeap written(true);
@@ -350,6 +412,87 @@ void StagingChunkTests(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t thread = 0; thread < Threads; ++thread) {
         Require(output.Data()[thread] == Pattern(thread), "resident heap mirror: an upload split into staging chunks: thread " + std::to_string(thread) + " read " + Hex(output.Data()[thread]) + " at heap offset " + Hex(First + thread * ThreadStride) + ", expected " + Hex(Pattern(thread)));
     }
+}
+
+struct DeviceHeapFull {
+    DeviceHeapFull() { AgcDriver::Graphics::SetDeviceHeapFullForTests(true); }
+    ~DeviceHeapFull() { AgcDriver::Graphics::SetDeviceHeapFullForTests(false); }
+    DeviceHeapFull(const DeviceHeapFull&) = delete;
+    DeviceHeapFull& operator=(const DeviceHeapFull&) = delete;
+};
+
+void FullDeviceHeapTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint64_t FilledBlocks = 300;
+    GuestHeap read(false, 1, JoinedBytes * 2);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint64_t block = 1; block < FilledBlocks; ++block) read.Store(block * Block + 8, 0x11u);
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const DeviceHeapFull full;
+    Dispatch(device, read, written, output);
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + JoinedBytes * 2);
+    Require(held.mirrors == 1 && held.bytes == FilledBlocks * Block, "resident heap mirror: a device heap reported full refused the new slab of a heap mirror while the heap mirrors held far less than there is to evict (" + std::to_string(held.mirrors) + " mirrors holding " + std::to_string(held.bytes >> 10u) + " KiB, expected 1 holding " + std::to_string((FilledBlocks * Block) >> 10u) + " KiB)");
+    CheckReads(output, "a device heap reported full", false);
+}
+
+struct HeapMirrorSlabReserve {
+    explicit HeapMirrorSlabReserve(std::uint64_t bytes) { AgcDriver::Graphics::SetHeapMirrorSlabReserveForTests(bytes); }
+    ~HeapMirrorSlabReserve() { AgcDriver::Graphics::SetHeapMirrorSlabReserveForTests(0); }
+    HeapMirrorSlabReserve(const HeapMirrorSlabReserve&) = delete;
+    HeapMirrorSlabReserve& operator=(const HeapMirrorSlabReserve&) = delete;
+};
+
+void FullDeviceHeapPastReserveTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::uint64_t FilledBlocks = 300;
+    GuestHeap read(false, 1, JoinedBytes * 2);
+    GuestHeap written(true);
+    const OutputBlock output;
+    for (std::uint64_t block = 1; block < FilledBlocks; ++block) read.Store(block * Block + 8, 0x22u);
+    for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) read.Store(thread * ThreadStride, Pattern(thread));
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    const HeapMirrorSlabReserve reserve(1);
+    const DeviceHeapFull full;
+    Dispatch(device, read, written, output);
+    const auto held = AgcDriver::Graphics::HeapMirrorsWithin(read.Address(), read.Address() + JoinedBytes * 2);
+    Require(held.mirrors == 1 && held.bytes == FilledBlocks * Block, "resident heap mirror: a device heap reported full refused the new slab of a heap mirror while the live slabs were past the refusal gate and the heap mirrors held less than the shrink step (" + std::to_string(held.mirrors) + " mirrors holding " + std::to_string(held.bytes >> 10u) + " KiB, expected 1 holding " + std::to_string((FilledBlocks * Block) >> 10u) + " KiB)");
+    CheckReads(output, "a device heap reported full past the slab refusal gate", false);
+}
+
+void RefusalEvictionTests(AgcDriver::VulkanDevice& device) {
+    constexpr std::size_t Victims = 5;
+    constexpr std::uint64_t VictimBytes = 1024 * Block;
+    const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
+    GuestHeap written(true);
+    const OutputBlock output;
+    const auto fill = [](GuestHeap& heap) {
+        for (std::uint64_t block = 0; block < VictimBytes; block += Block) heap.Store(block + 8, 0x11u);
+        for (std::uint32_t thread = 0; thread * ThreadStride < Block; ++thread) heap.Store(thread * ThreadStride, Pattern(thread));
+    };
+    std::array<std::unique_ptr<GuestHeap>, Victims> reads;
+    for (auto& read : reads) {
+        read = std::make_unique<GuestHeap>(false, 1, VictimBytes);
+        fill(*read);
+        Dispatch(device, *read, written, output);
+        const auto held = AgcDriver::Graphics::HeapMirrorsWithin(read->Address(), read->Address() + VictimBytes);
+        Require(held.mirrors == 1 && held.bytes == VictimBytes, "refusal eviction: a reusable candidate was not fully mirrored");
+    }
+    GuestHeap trigger(false, 1, VictimBytes);
+    fill(trigger);
+    const auto before = AgcDriver::Graphics::MirrorCounters().evictions;
+    AgcDriver::Graphics::SetAddressCopyLimit(512ull << 20u);
+    {
+        const HeapMirrorSlabReserve reserve(1);
+        const DeviceHeapFull full;
+        Dispatch(device, trigger, written, output);
+    }
+    AgcDriver::Graphics::SetAddressCopyLimit(0);
+    CheckReads(output, "refusal eviction: retried mirror", false);
+    std::size_t remaining = 0;
+    for (const auto& read : reads) remaining += AgcDriver::Graphics::HeapMirrorsWithin(read->Address(), read->Address() + VictimBytes).mirrors;
+    const auto evicted = AgcDriver::Graphics::MirrorCounters().evictions - before;
+    Require(remaining == 1 && evicted == Victims - 1, "refusal eviction: the shrink already included the pending 64 MiB but the retry evicted " + std::to_string(evicted) + " candidates and left " + std::to_string(remaining) + ", expected 4 evictions and 1 survivor");
+    std::puts("heap mirror refusal retry charges a pending allocation once: passed");
 }
 
 void StorageImageZeroStoreTests(AgcDriver::VulkanDevice& device) {
@@ -1157,6 +1300,8 @@ int main() {
             return VulkanTestSkipped;
         }
         if (sparse) {
+            ScanCollectionOrderingTests();
+            ScanReuseTests();
             ResidentTests(*device);
             StagingChunkTests(*device);
             ReusedAddressTests(*device);
@@ -1184,6 +1329,9 @@ int main() {
             if (!copied && !sparse) continue;
             for (const bool readFirst : {false, true}) PartialImportTests(*device, copied, readFirst);
         }
+        if (sparse) FullDeviceHeapTests(*device);
+        if (sparse) FullDeviceHeapPastReserveTests(*device);
+        if (sparse) RefusalEvictionTests(*device);
         std::puts("resident heap mirror tests passed");
         return 0;
     } catch (const std::exception& error) {
