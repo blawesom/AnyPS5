@@ -182,6 +182,8 @@ int main() {
 
         AgcDriverWaitIdle_nid_postfix();
 
+        const bool answersQueuedCopies = std::getenv("APS5_PIPELINE_COPY_AT_COMMIT") == nullptr && std::getenv("APS5_CPU_STORES") == nullptr;
+        if (answersQueuedCopies) {
         {
             const auto bytesAt = [](std::uint64_t address, std::array<std::uint32_t, 4>& words) {
                 return DrawPipeline::Queue0().StoredBytes(address, sizeof(words), std::as_writable_bytes(std::span(words)));
@@ -259,7 +261,9 @@ int main() {
             AgcDriverWaitIdle_nid_postfix();
             check(largeCopy == expected, "a 64 KiB copy landed other bytes than its source held");
         }
+        }
 
+        if (std::getenv("APS5_PIPELINE_WHOLE_DRAINS") == nullptr) {
         {
             using Range = DrawPipeline::Range;
             using Reason = DrawPipeline::DrainReason;
@@ -293,6 +297,7 @@ int main() {
             lateGate.release->store(true, std::memory_order_release);
             check(returns(two, Limit) && returns(three, Limit), "a drain did not return once the item that writes its bytes was committed");
             AgcDriverWaitIdle_nid_postfix();
+        }
         }
 
         LibcRunShutdown_nid_postfix();
